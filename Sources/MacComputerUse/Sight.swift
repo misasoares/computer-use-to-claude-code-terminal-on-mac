@@ -28,17 +28,13 @@ enum Sight {
             return CGRect(x: x, y: y, width: w, height: h)
         }
 
-        let q = query?.lowercased().trimmingCharacters(in: .whitespaces)
+        let q = query?.trimmingCharacters(in: .whitespaces)
         var hits: [TextHit] = []
         for obs in request.results ?? [] {
             guard let cand = obs.topCandidates(1).first else { continue }
             if let q, !q.isEmpty {
-                let lower = cand.string.lowercased()
-                guard let r = lower.range(of: q) else { continue }
-                // Converte o range da versão minúscula para a original (mesmo tamanho em quase todos os casos).
-                let start = cand.string.index(cand.string.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: r.lowerBound))
-                let end = cand.string.index(start, offsetBy: lower.distance(from: r.lowerBound, to: r.upperBound), limitedBy: cand.string.endIndex) ?? cand.string.endIndex
-                let box = (try? cand.boundingBox(for: start..<end))?.boundingBox ?? obs.boundingBox
+                guard let r = Text.range(of: q, in: cand.string) else { continue }
+                let box = (try? cand.boundingBox(for: r))?.boundingBox ?? obs.boundingBox
                 hits.append(TextHit(text: cand.string, rect: toGlobal(box), confidence: cand.confidence))
             } else {
                 hits.append(TextHit(text: cand.string, rect: toGlobal(obs.boundingBox), confidence: cand.confidence))
@@ -53,7 +49,7 @@ enum Sight {
                               threshold: Double, stableMs: Int) async throws -> String {
         let start = Date()
         func thumb() async throws -> [UInt8] {
-            let cap = try await Screen.capture(target, region: region, maxEdge: 400)
+            let cap = try await Screen.capture(target, region: region, limit: .edge(400), cursor: false)
             return Screen.gray(cap.image)
         }
         let baseline = try await thumb()
@@ -101,7 +97,7 @@ enum Sight {
         for i in 0..<count {
             if AppState.shared.isPaused { throw ToolError("Pausado pelo usuário.") }
             let tick = Date()
-            let cap = try await Screen.capture(target, region: region, maxEdge: cellMax)
+            let cap = try await Screen.capture(target, region: region, limit: .edge(cellMax))
             frames.append((cap.image, Date().timeIntervalSince(t0) * 1000))
             if i < count - 1 {
                 let spent = Date().timeIntervalSince(tick) * 1000

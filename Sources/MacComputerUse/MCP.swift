@@ -4,28 +4,36 @@ import CoreGraphics
 /// Servidor MCP (transporte Streamable HTTP, respostas em JSON simples).
 final class MCPServer {
     let config: Config
+    private let sessions = SessionStore()
     static let supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
     init(config: Config) { self.config = config }
 
     static let instructions = """
     Controla o Mac do usuário: tela, mouse, teclado, janelas, menus e área de transferência.
-    Fluxo: screenshot → agir → conferir (screenshot_after=true nas ações economiza uma chamada).
-    COORDENADAS: x,y são pixels do ÚLTIMO screenshot ou screenshot_window (origem no topo esquerdo da imagem). \
+    CARREGUE as ferramentas de uma vez (screenshot, screenshot_window, batch, click, click_text, key, type_text, wait_for, open_app, ax_tree).
+    RÁPIDO: cada chamada custa segundos; o servidor responde em milissegundos. Então:
+    - Sequência que você já sabe (clicar → digitar → return): um batch só. Ele para no primeiro erro e devolve o screenshot final.
+    - click, click_text, drag, scroll, key, menu, open_app, window_action e ax_action já esperam a tela assentar e devolvem o screenshot: \
+    NÃO chame wait nem screenshot depois. Passe screenshot_after=false quando não precisar ver.
+    - Carregamento, build, login: wait_for (texto ou janela aparecer/sumir). Render ou animação: wait_for_screen. wait só em último caso.
+    - Sabe o nome do botão? click_text direto, sem screenshot antes.
+    - Texto longo ou código: paste_text (preserva o que o usuário tinha copiado).
+    COORDENADAS: x,y são pixels do ÚLTIMO screenshot ou screenshot_window que você recebeu (origem no topo esquerdo da imagem). \
     space="zoom" usa os pixels do último zoom; space="global" usa pontos globais do macOS ("@g(x,y)" nas listagens). \
     "@(x,y)" nas listagens (ax_tree, ocr, list_windows) já está no espaço do último screenshot.
-    APPS NATIVOS (Xcode, Finder, Ajustes): prefira ax_tree + ax_action e menu (barra de menu).
+    Depois de screenshot_window, o clique traz a janela para frente sozinho e acompanha se ela mudar de lugar.
+    JANELAS: list_windows mostra "#id"; use window_id quando houver nomes repetidos.
+    APPS NATIVOS (Xcode, Finder, Ajustes): click_text, ax_tree com query + ax_action, e menu (barra de menu).
     APPS COM INTERFACE PRÓPRIA (Blender, Unity, Unreal, Godot, jogos, Electron sem acessibilidade): \
-    ax_tree vem vazio. Use ocr(query=...) para achar texto e clicar, zoom para ler painéis pequenos, \
+    ax_tree vem vazio. Use click_text ou ocr(query=...), zoom para ler painéis pequenos, \
     atalhos de teclado (menu lista os atalhos), e window_action move_resize para fixar o tamanho da janela.
     VIEWPORT 3D / JOGOS: drag com button="middle" (orbitar no Blender), modifiers ["shift"] (pan), \
     duration_ms para movimentos lentos; mouse_move_relative para câmera com cursor travado; \
-    hold_keys para andar (ex.: ["w"] por 1500 ms); capture_sequence para ver animação; \
-    wait_for_screen para esperar render, build ou carregamento.
+    hold_keys para andar (ex.: ["w"] por 1500 ms); capture_sequence para ver animação.
     Teclas seguradas com key_down/mouse_down ficam presas até key_up/mouse_up/release_all: sempre solte.
-    Scripts longos: clipboard_write + "cmd+v" é mais rápido e confiável que type_text.
     O usuário pode pausar tudo com ⌃⌥⌘. (ponto); se uma ferramenta disser "pausado", pare e avise.
-    Antes de ações irreversíveis (enviar, apagar, publicar, comprar, pagar), confirme com o usuário.
+    Antes de ações irreversíveis (enviar, apagar, publicar, comprar, pagar), confirme com o usuário e nunca as coloque num batch.
     """
 
     func route(_ req: HTTPRequest) async -> HTTPResponse {
@@ -39,13 +47,26 @@ final class MCPServer {
 
         switch req.method {
         case "POST": break
-        case "DELETE": return HTTPResponse(status: 200)
+        case "DELETE":
+            if let id = req.headers["mcp-session-id"] { sessions.remove(id) }
+            return HTTPResponse(status: 200)
         default: return HTTPResponse(status: 405, headers: ["Allow": "POST, DELETE"])
         }
 
         guard let json = try? JSONSerialization.jsonObject(with: req.body) else {
             return .json(rpcError(NSNull(), -32700, "Parse error"), status: 400)
         }
+        // Cada conexão do Claude Code recebe um ID no initialize e o repete em todas as chamadas.
+        let starting = (json as? [String: Any])?["method"] as? String == "initialize"
+        let session = starting ? sessions.create() : sessions.get(req.headers["mcp-session-id"] ?? "default")
+        return await Session.$current.withValue(session) {
+            var resp = await dispatch(json)
+            if starting { resp.headers["Mcp-Session-Id"] = session.id }
+            return resp
+        }
+    }
+
+    private func dispatch(_ json: Any) async -> HTTPResponse {
         if let batch = json as? [[String: Any]] {
             var out: [[String: Any]] = []
             for m in batch { if let r = await handle(m) { out.append(r) } }
@@ -68,7 +89,7 @@ final class MCPServer {
             return rpcResult(id, [
                 "protocolVersion": version,
                 "capabilities": ["tools": ["listChanged": false]],
-                "serverInfo": ["name": "mac-computer-use", "version": "0.1.0"],
+                "serverInfo": ["name": "mac-computer-use", "version": "0.2.0"],
                 "instructions": MCPServer.instructions,
             ])
         case "ping":
@@ -101,7 +122,7 @@ enum Tools {
         "description": "screenshot (padrão): pixels do último screenshot. zoom: pixels do último zoom. global: pontos do macOS.",
     ]
     private static let shotAfter: [String: Any] = [
-        "type": "boolean", "description": "Devolve um screenshot (mesma tela ou janela) logo após a ação.",
+        "type": "boolean", "description": "Espera a tela assentar e devolve o screenshot da mesma tela ou janela.",
     ]
     private static let mods: [String: Any] = [
         "type": "array", "items": ["type": "string"], "description": "cmd, shift, opt, ctrl, fn",
@@ -115,6 +136,7 @@ enum Tools {
         "properties": ["x": ["type": "number"], "y": ["type": "number"], "width": ["type": "number"], "height": ["type": "number"]],
         "required": ["x", "y", "width", "height"],
     ]
+    private static let windowID: [String: Any] = ["type": "integer", "description": "ID da janela (o #número do list_windows)."]
     private static let number: [String: Any] = ["type": "number"]
     private static let integer: [String: Any] = ["type": "integer"]
     private static let string: [String: Any] = ["type": "string"]
@@ -139,6 +161,7 @@ enum Tools {
         tool("screenshot_window", "Captura só uma janela (mesmo atrás de outras). Os cliques seguintes passam a ser relativos a ela.",
              ["app": ["type": "string", "description": "Nome ou bundle id. Padrão: app em foco."],
               "title": ["type": "string", "description": "Trecho do título, se o app tiver várias janelas."],
+              "window_id": windowID,
               "save_path": savePath],
              readOnly: true),
         tool("zoom", "Amplia uma região em resolução nativa (Retina) para ler textos e ícones pequenos. Não muda o espaço dos cliques; para clicar no que viu no zoom use space=\"zoom\".",
@@ -148,18 +171,30 @@ enum Tools {
              ["query": ["type": "string", "description": "Texto a procurar (sem diferenciar maiúsculas)."],
               "app": ["type": "string", "description": "Ler só a janela deste app."],
               "title": ["type": "string", "description": "Trecho do título da janela."],
+              "window_id": windowID,
               "display": ["type": "integer", "description": "Ler esta tela inteira."],
               "region": region, "space": coordSpace],
              readOnly: true),
         tool("list_displays", "Lista as telas conectadas, com tamanho, posição e escala.", readOnly: true),
         tool("list_apps", "Lista os apps abertos e qual está em foco.", readOnly: true),
-        tool("list_windows", "Lista as janelas visíveis com posição.", readOnly: true),
+        tool("list_windows", "Lista as janelas visíveis com ID, título e posição.",
+             ["all": ["type": "boolean", "description": "Inclui as minimizadas e as de outros Spaces."]], readOnly: true),
         tool("cursor_position", "Posição atual do cursor e o que está segurado (teclas e botões).", readOnly: true),
         tool("pixel_color", "Cor exata de um ou mais pontos (hex e RGB). Útil para conferir estado de jogo, barras e indicadores.",
              ["points": ["type": "array", "items": ["type": "array", "items": number, "minItems": 2, "maxItems": 2],
                          "description": "Lista de [x, y]."],
               "space": coordSpace],
              ["points"], readOnly: true),
+        tool("wait_for", "Espera um TEXTO aparecer na tela (ou sumir, com gone=true), ou uma JANELA abrir ou fechar (window=true). Devolve assim que acontece, com o screenshot. Use no lugar de wait para carregamento, build, login, diálogos.",
+             ["text": ["type": "string", "description": "Texto a esperar."],
+              "window": ["type": "boolean", "description": "Espera a janela de app/title em vez de um texto."],
+              "gone": ["type": "boolean", "description": "Espera sumir."],
+              "app": ["type": "string", "description": "Observa a janela deste app. Padrão: a tela ou janela do último screenshot."],
+              "title": ["type": "string", "description": "Trecho do título da janela."],
+              "region": region, "space": coordSpace,
+              "timeout_s": ["type": "number", "description": "Padrão 15, máximo 120."],
+              "screenshot_after": shotAfter],
+             readOnly: true),
         tool("wait_for_screen", "Espera a tela mudar (mode=change) ou parar de mudar (mode=stable): render, build, carregamento, animação acabar. Observa a mesma tela ou janela do último screenshot.",
              ["mode": ["type": "string", "enum": ["change", "stable"]],
               "region": region, "space": coordSpace,
@@ -176,12 +211,34 @@ enum Tools {
              readOnly: true),
         tool("ax_tree", "Lê a árvore de acessibilidade de um app nativo (botões, campos, textos) com IDs e posições. Em apps com interface própria (Blender, Unity, jogos) vem vazia: use ocr.",
              ["app": ["type": "string", "description": "Nome ou bundle id. Padrão: app em foco."],
+              "title": ["type": "string", "description": "Só a janela com este trecho no título."],
+              "query": ["type": "string", "description": "Só elementos que contêm este texto (bem mais curto que a árvore toda)."],
+              "role": ["type": "string", "description": "Só este tipo: Button, TextField, CheckBox, Link..."],
               "max_nodes": ["type": "integer", "description": "Padrão 250."],
               "max_depth": ["type": "integer", "description": "Padrão 30."],
               "include_menu_bar": ["type": "boolean"]],
              readOnly: true),
 
+        // Vários passos
+        tool("batch", "Executa vários passos em ordem numa chamada só e devolve o screenshot final. Para no primeiro erro e diz o que não rodou. As coordenadas valem para o screenshot que você já tem: se um passo muda a tela, use click_text nos seguintes. Não inclua ações irreversíveis (enviar, apagar, publicar, pagar).",
+             ["steps": ["type": "array", "minItems": 1, "maxItems": 30,
+                        "description": "Ex.: [{\"tool\":\"click\",\"args\":{\"x\":300,\"y\":80}},{\"tool\":\"type_text\",\"args\":{\"text\":\"oi\"}},{\"tool\":\"key\",\"args\":{\"keys\":\"return\"}},{\"tool\":\"wait_for\",\"args\":{\"text\":\"Pronto\"}}]",
+                        "items": ["type": "object",
+                                  "properties": ["tool": ["type": "string", "description": "Nome de outra ferramenta deste servidor."],
+                                                 "args": ["type": "object"]],
+                                  "required": ["tool"]]],
+              "screenshot_after": shotAfter],
+             ["steps"]),
+
         // Mouse
+        tool("click_text", "Clica num botão, link, campo ou texto pelo NOME, sem precisar de screenshot nem coordenadas. Procura na acessibilidade e depois por OCR. Se houver mais de um, lista as opções em vez de clicar.",
+             ["text": string,
+              "app": ["type": "string", "description": "Procura na janela deste app. Padrão: a tela ou janela do último screenshot."],
+              "title": ["type": "string", "description": "Trecho do título da janela."],
+              "window_id": windowID,
+              "index": ["type": "integer", "description": "Qual das opções, a partir de 1, quando houver várias."],
+              "button": button, "clicks": ["type": "integer"], "modifiers": mods, "screenshot_after": shotAfter],
+             ["text"]),
         tool("click", "Clica num ponto.",
              ["x": number, "y": number, "button": button,
               "clicks": ["type": "integer", "description": "1, 2 (duplo) ou 3 (triplo)."],
@@ -212,7 +269,9 @@ enum Tools {
               "space": coordSpace, "screenshot_after": shotAfter]),
 
         // Teclado
-        tool("type_text", "Digita texto no campo em foco (acentos e emoji ok; \\n vira Return). Para textos longos ou código prefira clipboard_write + key cmd+v.",
+        tool("type_text", "Digita texto no campo em foco (acentos e emoji ok; \\n vira Return). Para textos longos ou código prefira paste_text.",
+             ["text": string, "screenshot_after": shotAfter], ["text"]),
+        tool("paste_text", "Cola um texto no campo em foco de uma vez e devolve à área de transferência o que o usuário tinha copiado. Melhor que type_text para textos longos e código.",
              ["text": string, "screenshot_after": shotAfter], ["text"]),
         tool("key", "Pressiona uma tecla ou atalho: \"return\", \"esc\", \"tab\", \"cmd+t\", \"cmd+shift+4\", \"up\", \"f5\", \"num7\".",
              ["keys": string, "repeat": ["type": "integer", "description": "Quantas vezes (padrão 1)."],
@@ -232,7 +291,7 @@ enum Tools {
         tool("open_app", "Abre um app pelo nome ou bundle id, ou traz para frente se já estiver aberto.",
              ["name": string, "screenshot_after": shotAfter], ["name"]),
         tool("window_action", "Move/redimensiona (pontos globais), foca, minimiza, restaura, fecha ou alterna tela cheia de uma janela. Fixar o tamanho deixa as coordenadas previsíveis.",
-             ["app": ["type": "string", "description": "Padrão: app em foco."], "title": string,
+             ["app": ["type": "string", "description": "Padrão: app em foco."], "title": string, "window_id": windowID,
               "action": ["type": "string", "enum": ["move_resize", "focus", "minimize", "restore", "fullscreen", "close"]],
               "x": number, "y": number, "width": number, "height": number, "screenshot_after": shotAfter],
              ["action"]),
@@ -253,23 +312,165 @@ enum Tools {
         tool("clipboard_read", "Lê a área de transferência (texto, arquivos e imagem).", readOnly: true),
         tool("clipboard_write", "Copia texto ou uma imagem (arquivo) para a área de transferência.",
              ["text": string, "image_path": string]),
-        tool("wait", "Espera alguns segundos (máx. 30).", ["seconds": number], ["seconds"], readOnly: true),
+        tool("wait", "Espera um tempo fixo (máx. 30 s). Último recurso: prefira wait_for ou wait_for_screen, que voltam assim que a tela fica pronta.", ["seconds": number], ["seconds"], readOnly: true),
     ]
 
     // MARK: Execução
+
+    private static let readOnlyTools = Set(definitions.filter { ($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool == true }
+        .compactMap { $0["name"] as? String })
+    static let names = Set(definitions.compactMap { $0["name"] as? String })
+
+    /// Ações que devolvem screenshot sem precisar pedir: quase sempre o modelo pediria em seguida.
+    private static let shotByDefault: Set<String> = ["click", "click_text", "drag", "scroll", "key", "open_app", "window_action",
+                                                     "menu", "ax_action", "wait_for", "batch"]
+    /// Ferramentas que já devolvem imagem ou redefinem as coordenadas.
+    private static let imageTools: Set<String> = ["screenshot", "screenshot_window", "zoom", "capture_sequence", "clipboard_read"]
+
+    private static func schemaHasShot(_ name: String) -> Bool {
+        let d = definitions.first { $0["name"] as? String == name }
+        return ((d?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["screenshot_after"] != nil
+    }
+
+    static func wantsShot(_ name: String, _ a: [String: Any]) -> Bool {
+        guard schemaHasShot(name) else { return false }
+        if name == "menu", str(a, "action") == "list" || strings(a, "path").isEmpty { return false }
+        return (a["screenshot_after"] as? Bool) ?? shotByDefault.contains(name)
+    }
 
     static func call(_ name: String, _ a: [String: Any]) async -> [String: Any] {
         if AppState.shared.isPaused {
             return error("Controle PAUSADO pelo usuário (⌃⌥⌘. ou menu da barra). Pare e peça para ele retomar.")
         }
+        guard names.contains(name) else { return error("Ferramenta desconhecida: \(name)") }
         AppState.shared.markActivity()
+        let start = Date()
+        var result: [String: Any]
         do {
-            return ["content": try await run(name, a)]
+            if readOnlyTools.contains(name) || name == "release_all" {
+                result = ["content": try await perform(name, a)]
+            } else {
+                // Uma sessão por vez no mouse e no teclado, até o screenshot final da ação.
+                result = try await InputGate.shared.run {
+                    try Input.requireNotHeldByOther()
+                    return name == "batch" ? try await batch(a) : ["content": try await perform(name, a)]
+                }
+            }
         } catch let e as ToolError {
-            return error(e.message)
+            result = error(e.message)
         } catch {
-            return self.error("Erro: \(error.localizedDescription)")
+            result = self.error("Erro: \(error.localizedDescription)")
         }
+        Metrics.record(tool: name, ms: Date().timeIntervalSince(start) * 1000, ok: result["isError"] == nil,
+                       steps: (a["steps"] as? [Any])?.count)
+        return result
+    }
+
+    /// Roda uma ferramenta e, se for o caso, mostra o resultado na tela.
+    private static func perform(_ name: String, _ a: [String: Any]) async throws -> [[String: Any]] {
+        Session.current.refresh()
+        guard wantsShot(name, a) else { return try await run(name, a) }
+        // As que já esperaram uma condição não precisam assentar de novo.
+        let before = readOnlyTools.contains(name) ? nil : await Observe.begin(observed(name, a))
+        let out = try await run(name, a)
+        return out + (await show(before, target: observed(name, a)))
+    }
+
+    /// O que mostrar depois da ação: a janela pedida, senão a tela ou janela do último screenshot.
+    private static func observed(_ name: String, _ a: [String: Any]) -> CaptureTarget {
+        if ["click_text", "wait_for"].contains(name), a["app"] != nil || a["title"] != nil || a["window_id"] != nil,
+           let w = try? WindowList.find(app: str(a, "app"), title: str(a, "title"), id: int(a, "window_id")), w.onScreen {
+            return .window(w.id, w.label)
+        }
+        // Abrir outro app: a janela antiga não interessa mais.
+        if name == "open_app", let f = WindowList.front(),
+           let d = Screen.display(containing: CGPoint(x: f.bounds.midX, y: f.bounds.midY)) { return .display(d.index) }
+        return currentTarget
+    }
+
+    /// Screenshot depois de uma ação que já aconteceu: uma falha aqui não pode parecer falha da ação.
+    private static func show(_ before: Observe.Before?, target: CaptureTarget) async -> [[String: Any]] {
+        var notes: [String] = []
+        do {
+            if let before {
+                let note = try await Observe.settle(before, maxMs: 3000)
+                if !note.isEmpty { notes.append(note) }
+                if let f = WindowList.front(), f.id != before.front { notes.append("Janela em foco agora: \(f.label) (#\(f.id)).") }
+            }
+            let image: [[String: Any]]
+            if case .window(let id, _) = target, WindowList.one(id)?.onScreen != true {
+                notes.append("A janela fechou ou saiu da tela; mostrando a tela.")
+                image = try await shot(.display(0))
+            } else {
+                image = try await shot(target)
+            }
+            return (notes.isEmpty ? [] : [text(notes.joined(separator: " "))]) + image
+        } catch {
+            let why = (error as? ToolError)?.message ?? error.localizedDescription
+            return [text("A ação foi feita, mas não consegui o screenshot: \(why)")]
+        }
+    }
+
+    // MARK: Vários passos
+
+    struct Step {
+        let tool: String
+        let args: [String: Any]
+    }
+
+    /// Valida tudo antes de agir: um erro de digitação no passo 5 não deixa a tela pela metade.
+    static func parseSteps(_ a: [String: Any]) throws -> [Step] {
+        guard let raw = a["steps"] as? [[String: Any]], !raw.isEmpty else { throw ToolError("Passe steps: [{tool, args}, ...].") }
+        guard raw.count <= 30 else { throw ToolError("Máximo de 30 passos por batch.") }
+        return try raw.enumerated().map { i, s in
+            guard let tool = s["tool"] as? String, names.contains(tool), tool != "batch" else {
+                throw ToolError("Passo \(i + 1): ferramenta inválida (\(s["tool"] ?? "vazia")). Nada foi executado.")
+            }
+            if imageTools.contains(tool), i < raw.count - 1 {
+                throw ToolError("Passo \(i + 1): \(tool) só pode ser o último passo, porque você não veria a imagem antes dos seguintes. Nada foi executado.")
+            }
+            return Step(tool: tool, args: s["args"] as? [String: Any] ?? [:])
+        }
+    }
+
+    private static func batch(_ a: [String: Any]) async throws -> [String: Any] {
+        let steps = try parseSteps(a)
+        var log: [String] = []
+        var extra: [[String: Any]] = []
+        var before: Observe.Before?
+        var target = currentTarget
+        var failed = false
+        let endsWithImage = imageTools.contains(steps.last!.tool)
+        let wantShot = wantsShot("batch", a) && !endsWithImage
+
+        for (i, step) in steps.enumerated() {
+            do {
+                try AppState.shared.checkPaused()
+                Session.current.refresh()
+                let last = i == steps.count - 1
+                if last, wantShot, !readOnlyTools.contains(step.tool) { before = await Observe.begin(observed(step.tool, step.args)) }
+                let out = try await run(step.tool, step.args)
+                let said = out.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                log.append("\(i + 1). \(step.tool): \(said)")
+                extra += out.filter { $0["type"] as? String == "image" }
+                target = observed(step.tool, step.args)
+                // Respiro para o app processar o evento antes do próximo.
+                if !last, !readOnlyTools.contains(step.tool) { try await Task.sleep(nanoseconds: 60_000_000) }
+            } catch {
+                let why = (error as? ToolError)?.message ?? error.localizedDescription
+                log.append("\(i + 1). \(step.tool): ERRO: \(why)")
+                if i + 1 < steps.count {
+                    log.append("Não executei: " + steps[(i + 1)...].enumerated().map { "\(i + 2 + $0.offset). \($0.element.tool)" }.joined(separator: ", "))
+                }
+                failed = true
+                before = nil
+                break
+            }
+        }
+        var content = [text(log.joined(separator: "\n"))] + extra
+        if AppState.shared.isPaused { return ["content": content, "isError": true] }
+        if wantShot || failed { content += await show(before, target: target) }
+        return failed ? ["content": content, "isError": true] : ["content": content]
     }
 
     private static func error(_ msg: String) -> [String: Any] {
@@ -295,8 +496,15 @@ enum Tools {
         return v
     }
 
-    private static func point(_ a: [String: Any], _ kx: String = "x", _ ky: String = "y") throws -> CGPoint {
-        try AppState.shared.toGlobal(x: requireNum(a, kx), y: requireNum(a, ky), space: str(a, "space"))
+    /// Ponto global. Se a captura é de uma janela, garante que é ela que está sob o cursor.
+    private static func point(_ a: [String: Any], _ kx: String = "x", _ ky: String = "y", check: Bool = true) async throws -> CGPoint {
+        let space = str(a, "space")
+        let p = try AppState.shared.toGlobal(x: requireNum(a, kx), y: requireNum(a, ky), space: space)
+        let source = space == "zoom" ? AppState.shared.lastZoom : AppState.shared.lastShot
+        if check, space != "global", !Input.isHoldingButton, case .window(let id, _)? = source?.target {
+            try await WindowList.ensureReachable(p, window: id)
+        }
+        return p
     }
 
     private static func regionArg(_ a: [String: Any]) throws -> CGRect? {
@@ -316,6 +524,12 @@ enum Tools {
         }
     }
 
+    private static func askedWindow(_ a: [String: Any]) throws -> CaptureTarget? {
+        guard str(a, "app") != nil || str(a, "title") != nil || int(a, "window_id") != nil else { return nil }
+        let w = try WindowList.find(app: str(a, "app"), title: str(a, "title"), id: int(a, "window_id"))
+        return .window(w.id, w.label)
+    }
+
     /// Captura que vira o novo espaço de coordenadas dos cliques.
     private static func shot(_ target: CaptureTarget, savePath: String? = nil) async throws -> [[String: Any]] {
         let cap = try await Screen.capture(target)
@@ -328,15 +542,6 @@ enum Tools {
         return [text(note), try image(cap.image)]
     }
 
-    private static func finish(_ a: [String: Any], _ msg: String) async throws -> [[String: Any]] {
-        var out = [text(msg)]
-        if (a["screenshot_after"] as? Bool) == true {
-            try await Task.sleep(nanoseconds: 500_000_000)
-            out += try await shot(currentTarget)
-        }
-        return out
-    }
-
     private static func run(_ name: String, _ a: [String: Any]) async throws -> [[String: Any]] {
         switch name {
         // MARK: Ver
@@ -344,8 +549,8 @@ enum Tools {
             return try await shot(.display(int(a, "display") ?? 0), savePath: str(a, "save_path"))
 
         case "screenshot_window":
-            let (id, label, _) = try Screen.findWindow(app: str(a, "app"), title: str(a, "title"))
-            return try await shot(.window(id, label), savePath: str(a, "save_path"))
+            let w = try WindowList.find(app: str(a, "app"), title: str(a, "title"), id: int(a, "window_id"))
+            return try await shot(.window(w.id, w.label), savePath: str(a, "save_path"))
 
         case "zoom":
             let rect = try AppState.shared.toGlobalRect(x: requireNum(a, "x"), y: requireNum(a, "y"),
@@ -369,16 +574,15 @@ enum Tools {
 
         case "ocr":
             let target: CaptureTarget
-            if str(a, "app") != nil || str(a, "title") != nil {
-                let (id, label, _) = try Screen.findWindow(app: str(a, "app"), title: str(a, "title"))
-                target = .window(id, label)
+            if let w = try askedWindow(a) {
+                target = w
             } else if let d = int(a, "display") {
                 target = .display(d)
             } else {
                 target = currentTarget
             }
             let region = try regionArg(a)
-            let cap = try await Screen.capture(target, region: region, maxEdge: 5000, maxScale: 2)
+            let cap = try await Screen.capture(target, region: region, limit: .edge(5000), maxScale: 2)
             let hits = try Sight.recognize(cap, query: str(a, "query"))
             if hits.isEmpty {
                 return [text(str(a, "query").map { "Não achei \"\($0)\" em \(targetName(target))." } ?? "Nenhum texto reconhecido.")]
@@ -397,7 +601,7 @@ enum Tools {
             return [text(Apps.list())]
 
         case "list_windows":
-            return [text(Apps.windows())]
+            return [text(Apps.windows(all: (a["all"] as? Bool) ?? false))]
 
         case "cursor_position":
             let c = Input.cursor
@@ -412,13 +616,25 @@ enum Tools {
             }
             return [text(try await Sight.pixelColors(pts))]
 
+        case "wait_for":
+            let timeout = max(0.5, min(num(a, "timeout_s") ?? 15, 120))
+            let gone = (a["gone"] as? Bool) ?? false
+            if (a["window"] as? Bool) == true {
+                guard str(a, "app") != nil || str(a, "title") != nil else { throw ToolError("window=true precisa de app ou title.") }
+                return [text(try await Observe.waitForWindow(app: str(a, "app"), title: str(a, "title"), gone: gone, timeout: timeout))]
+            }
+            guard let wanted = str(a, "text") else { throw ToolError("Passe text, ou window=true com app ou title.") }
+            let region = try regionArg(a)
+            return [text(try await Observe.waitForText(wanted, gone: gone, target: { try askedWindow(a) ?? currentTarget },
+                                                       region: region, timeout: timeout))]
+
         case "wait_for_screen":
             let mode = str(a, "mode") == "change" ? "change" : "stable"
             let msg = try await Sight.waitForScreen(target: currentTarget, region: try regionArg(a), mode: mode,
                                                     timeout: max(0.5, min(num(a, "timeout_s") ?? 10, 120)),
                                                     threshold: max(0.0005, min(num(a, "threshold") ?? 0.01, 1)),
                                                     stableMs: max(100, int(a, "stable_ms") ?? 700))
-            return try await finish(a, msg)
+            return [text(msg)]
 
         case "capture_sequence":
             let (grid, msg) = try await Sight.sequence(target: currentTarget, region: try regionArg(a),
@@ -428,7 +644,7 @@ enum Tools {
             return [text(msg), try image(grid)]
 
         case "ax_tree":
-            let tree = try AX.tree(app: str(a, "app"),
+            let tree = try AX.tree(app: str(a, "app"), title: str(a, "title"), query: str(a, "query"), role: str(a, "role"),
                                    maxNodes: max(10, min(int(a, "max_nodes") ?? 250, 2000)),
                                    maxDepth: max(1, min(int(a, "max_depth") ?? 30, 80)),
                                    includeMenuBar: (a["include_menu_bar"] as? Bool) ?? false)
@@ -437,21 +653,42 @@ enum Tools {
         // MARK: Mouse
         case "click":
             try Input.requireAccessibility()
-            let p = try point(a)
+            let p = try await point(a)
             let clicks = int(a, "clicks") ?? 1
             let b = str(a, "button") ?? "left"
             try Input.click(at: p, button: b, count: clicks, modifiers: strings(a, "modifiers"))
-            return try await finish(a, "Clique \(b) x\(clicks) em global (\(Int(p.x)),\(Int(p.y))).")
+            return [text("Clique \(b) x\(clicks) em global (\(Int(p.x)),\(Int(p.y))).")]
+
+        case "click_text":
+            try Input.requireAccessibility()
+            guard let wanted = str(a, "text") else { throw ToolError("Falta text.") }
+            let target = try askedWindow(a) ?? currentTarget
+            let found = try await Observe.locate(wanted, target: target)
+            func options() -> String {
+                found.prefix(20).enumerated().map { "\($0.offset + 1). \($0.element.source) \"\($0.element.label)\" \(AX.describe($0.element.rect))" }
+                    .joined(separator: "\n")
+            }
+            guard !found.isEmpty else { throw ToolError("Não achei \"\(wanted)\" em \(targetName(target)).") }
+            if found.count > 1, int(a, "index") == nil {
+                throw ToolError("Há \(found.count) opções para \"\(wanted)\"; não cliquei. Chame de novo com index:\n\(options())")
+            }
+            let i = (int(a, "index") ?? 1) - 1
+            guard found.indices.contains(i) else { throw ToolError("index fora da lista:\n\(options())") }
+            let c = found[i]
+            let p = CGPoint(x: c.rect.midX, y: c.rect.midY)
+            if case .window(let id, _) = target { try await WindowList.ensureReachable(p, window: id) }
+            try Input.click(at: p, button: str(a, "button") ?? "left", count: int(a, "clicks") ?? 1, modifiers: strings(a, "modifiers"))
+            return [text("Cliquei em \(c.source) \"\(c.label)\" \(AX.describe(c.rect)).")]
 
         case "move_mouse":
             try Input.requireAccessibility()
-            let p = try point(a)
-            Input.move(to: p)
-            return try await finish(a, "Cursor em global (\(Int(p.x)),\(Int(p.y))).")
+            let p = try await point(a)
+            try Input.move(to: p)
+            return [text("Cursor em global (\(Int(p.x)),\(Int(p.y))).")]
 
         case "drag":
             try Input.requireAccessibility()
-            let from = try point(a, "from_x", "from_y"), to = try point(a, "to_x", "to_y")
+            let from = try await point(a, "from_x", "from_y"), to = try await point(a, "to_x", "to_y", check: false)
             let b = str(a, "button") ?? "left"
             let m = strings(a, "modifiers")
             if !m.isEmpty || b != "left" {
@@ -460,7 +697,7 @@ enum Tools {
             try Input.drag(from: from, to: to, button: b, modifiers: m,
                            duration: int(a, "duration_ms").map { max(30, min(Double($0), 20_000)) / 1000 },
                            holdMs: max(0, min(int(a, "hold_ms") ?? 80, 5000)))
-            return try await finish(a, "Arrastei (\(b)) de (\(Int(from.x)),\(Int(from.y))) até (\(Int(to.x)),\(Int(to.y))) global.")
+            return [text("Arrastei (\(b)) de (\(Int(from.x)),\(Int(from.y))) até (\(Int(to.x)),\(Int(to.y))) global.")]
 
         case "mouse_down":
             try Input.requireAccessibility()
@@ -472,19 +709,19 @@ enum Tools {
             try Input.requireAccessibility()
             let b = str(a, "button") ?? "left"
             try Input.mouseUp(button: b, modifiers: strings(a, "modifiers"))
-            return try await finish(a, "Soltei o botão \(b).")
+            return [text("Soltei o botão \(b).")]
 
         case "mouse_move_relative":
             try Input.requireAccessibility()
             let dx = try requireNum(a, "dx"), dy = try requireNum(a, "dy")
             let ms = max(0, min(int(a, "duration_ms") ?? 300, 20_000))
-            Input.moveRelative(dx: dx, dy: dy, duration: Double(ms) / 1000, steps: int(a, "steps").map { max(1, min($0, 5000)) })
-            return try await finish(a, "Movi relativo dx=\(Int(dx)) dy=\(Int(dy)) em \(ms) ms.")
+            try Input.moveRelative(dx: dx, dy: dy, duration: Double(ms) / 1000, steps: int(a, "steps").map { max(1, min($0, 5000)) })
+            return [text("Movi relativo dx=\(Int(dx)) dy=\(Int(dy)) em \(ms) ms.")]
 
         case "scroll":
             try Input.requireAccessibility()
             if num(a, "x") != nil, num(a, "y") != nil {
-                Input.move(to: try point(a))
+                try Input.move(to: await point(a))
                 usleep(50_000)
             }
             let dx = int(a, "dx") ?? 0, dy = int(a, "dy") ?? 0
@@ -493,7 +730,7 @@ enum Tools {
             Overlay.shared.hud((m.isEmpty ? "" : Overlay.prettyCombo(m.joined(separator: "+")) + " ")
                 + (dy > 0 ? "↓ " : dy < 0 ? "↑ " : "") + (dx > 0 ? "→ " : dx < 0 ? "← " : "") + "rolando")
             try Input.scroll(dx: dx, dy: dy, modifiers: m, pixels: str(a, "units") == "pixels")
-            return try await finish(a, "Rolei dx=\(dx) dy=\(dy).")
+            return [text("Rolei dx=\(dx) dy=\(dy).")]
 
         // MARK: Teclado
         case "type_text":
@@ -501,8 +738,15 @@ enum Tools {
             guard let t = a["text"] as? String else { throw ToolError("Falta text.") }
             let preview = t.replacingOccurrences(of: "\n", with: " ↩ ")
             Overlay.shared.hud("⌨︎  " + (preview.count > 34 ? String(preview.prefix(34)) + "…" : preview))
-            Input.typeText(t)
-            return try await finish(a, "Digitei \(t.count) caractere(s).")
+            try Input.typeText(t)
+            return [text("Digitei \(t.count) caractere(s).")]
+
+        case "paste_text":
+            try Input.requireAccessibility()
+            guard let t = a["text"] as? String, !t.isEmpty else { throw ToolError("Falta text.") }
+            Overlay.shared.hud("⌘ V  colando \(t.count) caracteres")
+            try await Clipboard.paste(t)
+            return [text("Colei \(t.count) caractere(s).")]
 
         case "key":
             try Input.requireAccessibility()
@@ -515,7 +759,7 @@ enum Tools {
                 try Input.pressCombo(combo)
                 if i < times - 1 { usleep(interval) }
             }
-            return try await finish(a, "Pressionei \(combo)\(times > 1 ? " x\(times)" : "").")
+            return [text("Pressionei \(combo)\(times > 1 ? " x\(times)" : "").")]
 
         case "hold_keys":
             try Input.requireAccessibility()
@@ -532,7 +776,7 @@ enum Tools {
                 waited += step
             }
             try Input.keyUp(keys)
-            return try await finish(a, "Segurei \(keys.joined(separator: "+")) por \(waited) ms.")
+            return [text("Segurei \(keys.joined(separator: "+")) por \(waited) ms.")]
 
         case "key_down":
             try Input.requireAccessibility()
@@ -547,7 +791,7 @@ enum Tools {
             let keys = strings(a, "keys")
             guard !keys.isEmpty else { throw ToolError("Passe keys.") }
             try Input.keyUp(keys)
-            return try await finish(a, "Soltei \(keys.joined(separator: "+")).")
+            return [text("Soltei \(keys.joined(separator: "+")).")]
 
         case "release_all":
             return [text(Input.releaseAll())]
@@ -556,7 +800,7 @@ enum Tools {
         case "open_app":
             guard let n = str(a, "name") else { throw ToolError("Falta name.") }
             Overlay.shared.hud("↗︎  Abrindo \(n)")
-            return try await finish(a, try Apps.open(n))
+            return [text(try await Apps.open(n))]
 
         case "window_action":
             guard let action = str(a, "action") else { throw ToolError("Falta action.") }
@@ -564,17 +808,17 @@ enum Tools {
             if let x = num(a, "x"), let y = num(a, "y"), let w = num(a, "width"), let h = num(a, "height") {
                 frame = CGRect(x: x, y: y, width: w, height: h)
             }
-            return try await finish(a, try WindowControl.action(app: str(a, "app"), title: str(a, "title"), action: action, frame: frame))
+            return [text(try await WindowControl.action(app: str(a, "app"), title: str(a, "title"), id: int(a, "window_id"), action: action, frame: frame))]
 
         case "menu":
             let path = strings(a, "path")
             let select = str(a, "action") != "list"
             if select, !path.isEmpty { Overlay.shared.hud("☰  " + path.joined(separator: " › ")) }
-            return try await finish(a, try WindowControl.menu(app: str(a, "app"), path: path, select: select))
+            return [text(try WindowControl.menu(app: str(a, "app"), path: path, select: select))]
 
         case "ax_action":
             guard let id = int(a, "id"), let action = str(a, "action") else { throw ToolError("Passe id e action.") }
-            return try await finish(a, try AX.perform(id: id, action: action, value: a["value"] as? String))
+            return [text(try AX.perform(id: id, action: action, value: a["value"] as? String))]
 
         // MARK: Área de transferência e utilidades
         case "clipboard_read":
@@ -600,7 +844,11 @@ enum Tools {
 
         case "wait":
             let s = max(0, min(num(a, "seconds") ?? 1, 30))
-            try await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000))
+            let end = Date().addingTimeInterval(s)
+            while Date() < end {
+                try AppState.shared.checkPaused()
+                try await Task.sleep(nanoseconds: UInt64(max(0, min(0.1, end.timeIntervalSinceNow)) * 1_000_000_000))
+            }
             return [text("Esperei \(s)s.")]
 
         default:

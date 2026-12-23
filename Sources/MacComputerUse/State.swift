@@ -16,8 +16,25 @@ enum CaptureTarget {
 struct ShotInfo {
     let target: CaptureTarget
     let region: CGRect?     // recorte global usado na captura, se houve
-    let bounds: CGRect      // área capturada, em pontos globais (origem no topo esquerdo da tela principal)
+    var bounds: CGRect      // área capturada, em pontos globais (origem no topo esquerdo da tela principal)
     let scale: CGFloat      // pixels da imagem por ponto
+    var frame: CGRect? = nil    // moldura da janela na captura (nil para telas)
+    var stale: String? = nil    // motivo de as coordenadas não valerem mais
+
+    /// Ajusta a captura à posição atual da janela.
+    func tracking(_ now: CGRect?) -> ShotInfo {
+        guard let frame else { return self }
+        var s = self
+        guard let now else { s.stale = "a janela fechou"; return s }
+        if abs(now.width - frame.width) > 1 || abs(now.height - frame.height) > 1 {
+            s.stale = "a janela mudou de tamanho"
+            return s
+        }
+        s.stale = nil
+        s.bounds = bounds.offsetBy(dx: now.minX - frame.minX, dy: now.minY - frame.minY)
+        s.frame = now
+        return s
+    }
 }
 
 final class AppState {
@@ -25,8 +42,6 @@ final class AppState {
 
     private let lock = NSLock()
     private var _paused = false
-    private var _lastShot: ShotInfo?
-    private var _lastZoom: ShotInfo?
 
     /// Chamado na main thread quando algo muda (pausa, atividade).
     var onChange: ((_ active: Bool) -> Void)?
@@ -42,14 +57,19 @@ final class AppState {
         notify(active: false)
     }
 
+    func checkPaused() throws {
+        if isPaused { throw ToolError("Pausado pelo usuário. Pare e peça para ele retomar.") }
+    }
+
+    // Capturas da sessão atual.
     var lastShot: ShotInfo? {
-        get { lock.lock(); defer { lock.unlock() }; return _lastShot }
-        set { lock.lock(); _lastShot = newValue; lock.unlock() }
+        get { Session.current.lastShot }
+        set { Session.current.lastShot = newValue }
     }
 
     var lastZoom: ShotInfo? {
-        get { lock.lock(); defer { lock.unlock() }; return _lastZoom }
-        set { lock.lock(); _lastZoom = newValue; lock.unlock() }
+        get { Session.current.lastZoom }
+        set { Session.current.lastZoom = newValue }
     }
 
     private var activityGeneration = 0
@@ -76,11 +96,13 @@ final class AppState {
             return CGPoint(x: x, y: y)
         case "zoom":
             guard let z = lastZoom else { throw ToolError("Nenhum zoom feito ainda. Use a ferramenta zoom antes de space=\"zoom\".") }
+            if let why = z.stale { throw ToolError("O último zoom não vale mais: \(why). Capture de novo.") }
             return CGPoint(x: z.bounds.minX + x / z.scale, y: z.bounds.minY + y / z.scale)
         default:
             guard let s = lastShot else {
                 throw ToolError("Tire um screenshot antes: as coordenadas são relativas ao último screenshot. Ou passe space=\"global\".")
             }
+            if let why = s.stale { throw ToolError("O último screenshot não vale mais: \(why). Capture de novo.") }
             return CGPoint(x: s.bounds.minX + x / s.scale, y: s.bounds.minY + y / s.scale)
         }
     }
@@ -94,7 +116,7 @@ final class AppState {
 
     /// Converte pontos globais para coordenadas do último screenshot, se o ponto estiver nele.
     func toShot(_ p: CGPoint) -> CGPoint? {
-        guard let s = lastShot, s.bounds.contains(p) else { return nil }
+        guard let s = lastShot, s.stale == nil, s.bounds.contains(p) else { return nil }
         return CGPoint(x: (p.x - s.bounds.minX) * s.scale, y: (p.y - s.bounds.minY) * s.scale)
     }
 }
@@ -102,6 +124,9 @@ final class AppState {
 struct Config {
     let port: UInt16
     let token: String
+
+    /// Rodando ao lado do app instalado (MCU_PORT=8766), para testes.
+    static var isTestInstance: Bool { ProcessInfo.processInfo.environment["MCU_PORT"] != nil }
 
     static var directory: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -115,7 +140,10 @@ struct Config {
         if let data = try? Data(contentsOf: file),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let token = obj["token"] as? String, !token.isEmpty {
-            let port = (obj["port"] as? NSNumber)?.uint16Value ?? 8765
+            // MCU_PORT: instância de teste em paralelo com a instalada.
+            let port = ProcessInfo.processInfo.environment["MCU_PORT"].flatMap(UInt16.init)
+                ?? (obj["port"] as? NSNumber)?.uint16Value ?? 8765
+            if obj["image_resolution"] as? String == "high" { Screen.modelLimit = .high }
             return Config(port: port, token: token)
         }
         var bytes = [UInt8](repeating: 0, count: 32)

@@ -17,13 +17,43 @@ struct Capture {
     let bounds: CGRect          // área capturada em pontos globais
     let target: CaptureTarget
     let region: CGRect?
+    var frame: CGRect? = nil
 
     var scale: CGFloat { CGFloat(image.width) / bounds.width }
-    var info: ShotInfo { ShotInfo(target: target, region: region, bounds: bounds, scale: scale) }
+    var info: ShotInfo { ShotInfo(target: target, region: region, bounds: bounds, scale: scale, frame: frame) }
+}
+
+/// Limites de imagem da API. Acima deles a API reduz a imagem e as coordenadas se perdem.
+/// Custo: um token por bloco de 28x28 pixels.
+struct ImageLimit {
+    let edge: CGFloat
+    let tokens: Int
+
+    /// Vale para todos os modelos.
+    static let standard = ImageLimit(edge: 1568, tokens: 1568)
+    /// Claude 4.7 em diante.
+    static let high = ImageLimit(edge: 2576, tokens: 4784)
+
+    static func edge(_ e: CGFloat) -> ImageLimit { ImageLimit(edge: e, tokens: .max) }
+
+    static func tokens(_ w: Int, _ h: Int) -> Int { ((w + 27) / 28) * ((h + 27) / 28) }
+
+    /// Maior escala (até maxScale) em que a imagem cabe nos limites.
+    func scale(for size: CGSize, maxScale: CGFloat) -> CGFloat {
+        var s = min(maxScale, edge / max(size.width, size.height))
+        guard tokens != .max else { return s }
+        while s > 0.05 {
+            let w = Int((size.width * s).rounded()), h = Int((size.height * s).rounded())
+            if ImageLimit.tokens(w, h) <= tokens { break }
+            s -= 0.002
+        }
+        return s
+    }
 }
 
 enum Screen {
-    /// Lado maior da imagem enviada ao modelo. Acima disso a API reduz a imagem e as coordenadas se perdem.
+    static var modelLimit = ImageLimit.standard
+    /// Lado maior de grades e imagens sem coordenadas.
     static let maxLongEdge: CGFloat = 1456
 
     /// Telas ativas: a principal primeiro, depois da esquerda para a direita.
@@ -70,43 +100,22 @@ enum Screen {
         }
     }
 
-    /// Acha uma janela visível por app (nome/bundle id) e trecho do título. Sem app: app em foco.
-    static func findWindow(app: String?, title: String?) throws -> (CGWindowID, String, CGRect) {
-        var pid: pid_t?
-        if let app, !app.isEmpty {
-            guard let a = Apps.findRunning(app) else { throw ToolError("App \"\(app)\" não está aberto. Veja list_apps.") }
-            pid = a.processIdentifier
-        } else {
-            pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        }
-        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let q = title?.lowercased()
-        for w in info {
-            guard (w[kCGWindowLayer as String] as? Int) == 0,
-                  let owner = w[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
-                  let id = w[kCGWindowNumber as String] as? CGWindowID,
-                  let b = w[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: b as CFDictionary),
-                  rect.width > 40, rect.height > 40 else { continue }
-            let name = (w[kCGWindowName as String] as? String) ?? ""
-            if let q, !q.isEmpty, !name.lowercased().contains(q) { continue }
-            let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? "?"
-            return (id, name.isEmpty ? ownerName : "\(ownerName) — \(name)", rect)
-        }
-        throw ToolError("Nenhuma janela visível encontrada\(app.map { " para \"\($0)\"" } ?? "")\(title.map { " com título contendo \"\($0)\"" } ?? ""). Veja list_windows.")
-    }
-
     /// Captura uma tela ou janela, com recorte opcional (retângulo global).
     /// maxScale limita os pixels por ponto (1 = tamanho em pontos; 2+ = nitidez Retina).
     static func capture(_ target: CaptureTarget, region: CGRect? = nil,
-                        maxEdge: CGFloat = maxLongEdge, maxScale: CGFloat = 1) async throws -> Capture {
+                        limit: ImageLimit? = nil, maxScale: CGFloat = 1,
+                        cursor: Bool = true) async throws -> Capture {
         try requirePermission()
+        if case .window(let id, let name) = target, let w = WindowList.one(id), !w.onScreen {
+            throw ToolError("\(name) (#\(id)) está minimizada ou em outro Space, e o macOS não a captura assim. Traga com window_action focus, window_id=\(id).")
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let own = content.applications.filter { $0.processID == getpid() }
         let filter: SCContentFilter
         var bounds: CGRect
         var source: CGRect?
         var native: CGFloat = 2
+        var frame: CGRect?
 
         switch target {
         case .display(let i):
@@ -127,10 +136,11 @@ enum Screen {
             }
         case .window(let id, _):
             guard let w = content.windows.first(where: { $0.windowID == id }) else {
-                throw ToolError("A janela não está mais visível. Rode screenshot_window de novo.")
+                throw ToolError("A janela fechou ou não pode ser capturada. Veja list_windows.")
             }
             filter = SCContentFilter(desktopIndependentWindow: w)
             bounds = w.frame
+            frame = w.frame
             if let d = display(containing: CGPoint(x: w.frame.midX, y: w.frame.midY)) { native = nativeScale(d.id) }
             if let region {
                 let r = region.intersection(w.frame).integral
@@ -140,14 +150,14 @@ enum Screen {
             }
         }
 
-        let scale = max(0.05, min(maxScale, native, maxEdge / max(bounds.width, bounds.height)))
+        let scale = max(0.05, (limit ?? modelLimit).scale(for: bounds.size, maxScale: min(maxScale, native)))
         let config = SCStreamConfiguration()
         config.width = max(1, Int((bounds.width * scale).rounded()))
         config.height = max(1, Int((bounds.height * scale).rounded()))
-        config.showsCursor = true
+        config.showsCursor = cursor
         if let source { config.sourceRect = source }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return Capture(image: image, bounds: bounds, target: target, region: region)
+        return Capture(image: image, bounds: bounds, target: target, region: region, frame: frame)
     }
 
     static func jpeg(_ image: CGImage, quality: Double = 0.85) throws -> Data {

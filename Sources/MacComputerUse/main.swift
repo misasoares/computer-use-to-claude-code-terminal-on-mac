@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon(active: false)
 
         Overlay.shared.setup()
+        KeyboardLayout.start()
         AppState.shared.onChange = { [weak self] active in
             self?.updateIcon(active: active)
             Overlay.shared.setActive(active && !AppState.shared.isPaused)
@@ -32,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         registerHotKey()
-        requestPermissions()
+        if !Config.isTestInstance { requestPermissions() }
     }
 
     // MARK: Ícone

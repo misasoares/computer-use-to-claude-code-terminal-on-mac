@@ -10,10 +10,22 @@ enum Input {
     private static var heldKeys: [CGKeyCode] = []
     private static var heldButtons: Set<String> = []
     private static var heldFlags: CGEventFlags = []
+    private static var holder: String?      // sessão que está segurando
+
+    static var isHolding: Bool { lock.withLock { !heldKeys.isEmpty || !heldButtons.isEmpty } }
+    static var isHoldingButton: Bool { lock.withLock { !heldButtons.isEmpty } }
+
+    /// Com teclas ou botões presos por uma sessão, o clique de outra viraria arrasto ou atalho.
+    static func requireNotHeldByOther() throws {
+        let id = Session.current.id
+        if isHolding, lock.withLock({ holder }) != id {
+            throw ToolError("Outra sessão do Claude está segurando teclas ou botões. Espere ela soltar ou use release_all.")
+        }
+    }
 
     static func requireAccessibility() throws {
         guard AXIsProcessTrusted() else {
-            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: !Config.isTestInstance] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
             throw ToolError("Sem permissão de Acessibilidade. Libere \"Mac Computer Use\" em Ajustes do Sistema > Privacidade e Segurança > Acessibilidade.")
         }
@@ -62,22 +74,23 @@ enum Input {
         return (.mouseMoved, .left)
     }
 
-    static func move(to p: CGPoint) {
+    static func move(to p: CGPoint) throws {
         let (type, button) = moveEvent()
-        glide(to: p, type: type, button: button)
+        try glide(to: p, type: type, button: button)
     }
 
     /// Desliza o cursor até p numa curva leve, com aceleração e frenagem.
     /// Sem animação (desligada no menu) e sem duração explícita, o cursor vai direto.
     static func glide(to p: CGPoint, type: CGEventType, button: CGMouseButton = .left,
-                      flags: CGEventFlags = [], duration: Double? = nil) {
+                      flags: CGEventFlags = [], duration: Double? = nil) throws {
+        try AppState.shared.checkPaused()
         let start = cursor
         let dist = hypot(p.x - start.x, p.y - start.y)
         guard dist > 3, Overlay.enabled || duration != nil else {
             post(type, at: p, button: button, flags: flags)
             return
         }
-        let total = duration ?? min(0.55, max(0.15, 0.12 + Double(dist) / 2600))
+        let total = duration ?? min(0.22, max(0.08, 0.06 + Double(dist) / 8000))
         let steps = max(8, Int(total * 120))
         // Ponto de controle deslocado na perpendicular: trajetória levemente curva, como a mão.
         // Com duração explícita (arrasto preciso) a trajetória é reta.
@@ -87,6 +100,7 @@ enum Input {
         let stepDelay = useconds_t(total / Double(steps) * 1_000_000)
         var last = start
         for i in 1...steps {
+            try AppState.shared.checkPaused()
             let t = CGFloat(i) / CGFloat(steps)
             let e = t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2   // easeInOutCubic
             let u = 1 - e
@@ -102,14 +116,16 @@ enum Input {
     static func click(at p: CGPoint, button: String, count: Int, modifiers: [String]) throws {
         let flags = try modifierFlags(modifiers)
         let b = buttonEvents(button)
-        move(to: p)
-        usleep(Overlay.enabled ? 70_000 : 40_000)
+        try move(to: p)
+        usleep(35_000)      // tempo para o app processar o hover
         Overlay.shared.ripple(at: p, count: count, right: button == "right")
-        for i in 1...max(1, min(count, 3)) {
+        let total = max(1, min(count, 3))
+        for i in 1...total {
+            try AppState.shared.checkPaused()
             post(b.down, at: p, button: b.button, flags: flags, clickState: Int64(i))
             usleep(15_000)
             post(b.up, at: p, button: b.button, flags: flags, clickState: Int64(i))
-            usleep(55_000)
+            if i < total { usleep(55_000) }
         }
     }
 
@@ -119,7 +135,7 @@ enum Input {
         let p = cursor
         Overlay.shared.ripple(at: p, right: button == "right")
         post(b.down, at: p, button: b.button, flags: flags, clickState: 1)
-        lock.lock(); heldButtons.insert(button); lock.unlock()
+        lock.lock(); heldButtons.insert(button); holder = Session.current.id; lock.unlock()
     }
 
     static func mouseUp(button: String, modifiers: [String]) throws {
@@ -133,18 +149,36 @@ enum Input {
                      duration: Double? = nil, holdMs: Int = 80) throws {
         let flags = try modifierFlags(modifiers)
         let ev = buttonEvents(button)
-        move(to: a)
-        usleep(50_000)
+        try move(to: a)
+        usleep(35_000)
+        try AppState.shared.checkPaused()
         Overlay.shared.ripple(at: a, right: button == "right")
         post(ev.down, at: a, button: ev.button, flags: flags, clickState: 1)
-        usleep(useconds_t(max(0, holdMs)) * 1000)
+        // Solta o botão mesmo se a pausa interromper no meio.
+        var end = b
+        defer {
+            post(ev.up, at: end, button: ev.button, flags: flags, clickState: 1)
+            Overlay.shared.ripple(at: end, right: button == "right")
+        }
+        do {
+            try dragPath(from: a, to: b, ev: ev, flags: flags, duration: duration, holdMs: holdMs)
+        } catch {
+            end = cursor
+            throw error
+        }
+    }
+
+    private static func dragPath(from a: CGPoint, to b: CGPoint, ev: ButtonEvents, flags: CGEventFlags,
+                                 duration: Double?, holdMs: Int) throws {
+        try pausableSleep(ms: max(0, holdMs))
         if Overlay.enabled || duration != nil {
-            glide(to: b, type: ev.drag, button: ev.button, flags: flags, duration: duration)
+            try glide(to: b, type: ev.drag, button: ev.button, flags: flags, duration: duration)
         } else {
             // Mesmo sem animação, o arrasto precisa de passos intermediários para os apps reconhecerem.
             let steps = 25
             var last = a
             for i in 1...steps {
+                try AppState.shared.checkPaused()
                 let t = CGFloat(i) / CGFloat(steps)
                 let q = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
                 post(ev.drag, at: q, button: ev.button, flags: flags,
@@ -154,17 +188,26 @@ enum Input {
             }
         }
         usleep(60_000)
-        post(ev.up, at: b, button: ev.button, flags: flags, clickState: 1)
-        Overlay.shared.ripple(at: b, right: button == "right")
+    }
+
+    /// Espera em fatias curtas, para a pausa valer na hora.
+    private static func pausableSleep(ms: Int) throws {
+        var left = ms
+        while left > 0 {
+            try AppState.shared.checkPaused()
+            usleep(useconds_t(min(20, left)) * 1000)
+            left -= 20
+        }
     }
 
     /// Movimento relativo com deltas (câmera de jogo com cursor travado, viewport 3D).
-    static func moveRelative(dx: Double, dy: Double, duration: Double, steps: Int?) {
+    static func moveRelative(dx: Double, dy: Double, duration: Double, steps: Int?) throws {
         let n = max(1, steps ?? max(1, Int(duration * 120)))
         let (type, button) = moveEvent()
         var sentX = 0.0, sentY = 0.0
         let stepDelay = useconds_t(duration / Double(n) * 1_000_000)
         for i in 1...n {
+            try AppState.shared.checkPaused()
             let tx = (dx * Double(i) / Double(n)).rounded(), ty = (dy * Double(i) / Double(n)).rounded()
             let d = CGPoint(x: tx - sentX, y: ty - sentY)
             sentX = tx; sentY = ty
@@ -185,13 +228,15 @@ enum Input {
 
     // MARK: Teclado
 
-    static func typeText(_ text: String) {
+    static func typeText(_ text: String) throws {
         let lines = text.components(separatedBy: "\n")
         for (i, line) in lines.enumerated() {
+            try AppState.shared.checkPaused()
             if i > 0 { pressKey(code: 36, flags: []) }   // Return
             var chunk: [UniChar] = []
-            func flush() {
+            func flush() throws {
                 guard !chunk.isEmpty else { return }
+                try AppState.shared.checkPaused()
                 for down in [true, false] {
                     guard let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { continue }
                     e.flags = []
@@ -203,22 +248,36 @@ enum Input {
             }
             for ch in line {
                 let units = Array(String(ch).utf16)
-                if chunk.count + units.count > 16 { flush() }
+                if chunk.count + units.count > 16 { try flush() }
                 chunk.append(contentsOf: units)
             }
-            flush()
+            try flush()
         }
+    }
+
+    /// Separa "cmd+shift+t" em modificadores e tecla. "cmd++" e "+" são a tecla de mais.
+    static func splitCombo(_ combo: String) -> (mods: [String], key: String) {
+        let c = combo.lowercased().trimmingCharacters(in: .whitespaces)
+        if c == "+" { return ([], "+") }
+        let plus = c.hasSuffix("++")
+        var parts = (plus ? String(c.dropLast(2)) : c).split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        // "num+" é uma tecla do teclado numérico.
+        if !plus, c.hasSuffix("num+") { return (Array(parts.dropLast()), "num+") }
+        if plus { return (parts, "+") }
+        let key = parts.popLast() ?? ""
+        return (parts, key)
     }
 
     /// Aceita combinações como "cmd+shift+t", "return", "esc", "f5", "cmd+space".
     static func pressCombo(_ combo: String) throws {
-        let parts = combo.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
-        guard let keyName = parts.last, !keyName.isEmpty else { throw ToolError("Tecla vazia.") }
-        let flags = try modifierFlags(Array(parts.dropLast()))
-        guard let code = keyCode(keyName) else {
+        let (mods, keyName) = splitCombo(combo)
+        guard !keyName.isEmpty else { throw ToolError("Tecla vazia.") }
+        var flags = try modifierFlags(mods)
+        guard let k = stroke(keyName) else {
             throw ToolError("Tecla desconhecida: \"\(keyName)\". Para texto, use type_text.")
         }
-        pressKey(code: code, flags: flags)
+        if k.shift { flags.insert(.maskShift) }
+        pressKey(code: k.code, flags: flags)
     }
 
     static func pressKey(code: CGKeyCode, flags: CGEventFlags) {
@@ -237,11 +296,13 @@ enum Input {
     /// Segura teclas (inclusive modificadores) até key_up ou release_all.
     static func keyDown(_ names: [String]) throws {
         let codes = try names.map { n -> CGKeyCode in
-            guard let c = keyCode(n.lowercased()) else { throw ToolError("Tecla desconhecida: \"\(n)\".") }
+            guard let c = stroke(n.lowercased())?.code else { throw ToolError("Tecla desconhecida: \"\(n)\".") }
             return c
         }
         for code in codes {
+            try AppState.shared.checkPaused()
             lock.lock()
+            holder = Session.current.id
             if let f = modifierFlag(code) { heldFlags.insert(f) }
             if !heldKeys.contains(code) { heldKeys.append(code) }
             lock.unlock()
@@ -252,7 +313,7 @@ enum Input {
 
     static func keyUp(_ names: [String]) throws {
         let codes = try names.map { n -> CGKeyCode in
-            guard let c = keyCode(n.lowercased()) else { throw ToolError("Tecla desconhecida: \"\(n)\".") }
+            guard let c = stroke(n.lowercased())?.code else { throw ToolError("Tecla desconhecida: \"\(n)\".") }
             return c
         }
         for code in codes.reversed() { release(code) }
@@ -309,6 +370,12 @@ enum Input {
         case 63: return .maskSecondaryFn
         default: return nil
         }
+    }
+
+    /// Caracteres seguem o layout do teclado; teclas com nome (return, f5, num7) são fixas.
+    static func stroke(_ name: String) -> KeyboardLayout.Stroke? {
+        if name.count == 1, let s = KeyboardLayout.stroke(name) { return s }
+        return keyCode(name).map { KeyboardLayout.Stroke(code: $0, shift: false) }
     }
 
     static func keyCode(_ name: String) -> CGKeyCode? {

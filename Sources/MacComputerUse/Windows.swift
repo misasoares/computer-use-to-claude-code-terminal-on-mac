@@ -19,26 +19,23 @@ enum WindowControl {
         return e
     }
 
-    private static func window(of a: NSRunningApplication, title: String?) throws -> AXUIElement {
-        let root = appElement(a)
-        let windows = (AX.attr(root, "AXWindows") as? [AXUIElement]) ?? []
-        if let title, !title.isEmpty {
-            let q = title.lowercased()
-            if let w = windows.first(where: { (AX.string($0, "AXTitle") ?? "").lowercased().contains(q) }) { return w }
-            let titles = windows.compactMap { AX.string($0, "AXTitle") }.map { "\"\($0)\"" }.joined(separator: ", ")
-            throw ToolError("Nenhuma janela com título contendo \"\(title)\". Janelas: \(titles.isEmpty ? "nenhuma" : titles)")
-        }
-        if let main = AX.attr(root, "AXMainWindow"), CFGetTypeID(main) == AXUIElementGetTypeID() { return main as! AXUIElement }
-        if let focused = AX.attr(root, "AXFocusedWindow"), CFGetTypeID(focused) == AXUIElementGetTypeID() { return focused as! AXUIElement }
-        guard let first = windows.first else { throw ToolError("\(a.localizedName ?? "O app") não tem janelas acessíveis.") }
-        return first
-    }
-
-    static func action(app name: String?, title: String?, action: String, frame: CGRect?) throws -> String {
+    static func action(app name: String?, title: String?, id: Int?, action: String, frame: CGRect?) async throws -> String {
         try Input.requireAccessibility()
-        let a = try app(name)
-        let w = try window(of: a, title: title)
-        let label = "\"\(AX.string(w, "AXTitle") ?? a.localizedName ?? "janela")\""
+        let info = try WindowList.find(app: name, title: title, id: id)
+        let a = NSRunningApplication(processIdentifier: info.pid)
+        var element = WindowList.element(for: info)
+        if element == nil, action == "focus" || action == "restore" {
+            // A acessibilidade só enxerga o Space atual: ativar o app troca para o Space dele.
+            WindowList.raise(info)
+            for _ in 0..<30 where element == nil {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                element = WindowList.element(for: info)
+            }
+        }
+        guard let w = element else {
+            throw ToolError("\(info.label) (#\(info.id)) está em outro Space ou não é acessível. Use action=focus antes.")
+        }
+        let label = "\"\(AX.string(w, "AXTitle") ?? a?.localizedName ?? "janela")\""
         func check(_ r: AXError, _ what: String) throws {
             guard r == .success else { throw ToolError("Não consegui \(what) (AXError \(r.rawValue)). A janela pode não permitir.") }
         }
@@ -51,8 +48,10 @@ enum WindowControl {
             try check(AXUIElementSetAttributeValue(w, "AXPosition" as CFString, AXValueCreate(.cgPoint, &origin)!), "mover")
             _ = AXUIElementSetAttributeValue(w, "AXSize" as CFString, AXValueCreate(.cgSize, &size)!)
         case "focus":
-            _ = AXUIElementPerformAction(w, "AXRaise" as CFString)
-            _ = try? Apps.open(a.bundleIdentifier ?? a.localizedName ?? "")
+            if (AX.attr(w, "AXMinimized") as? Bool) == true {
+                _ = AXUIElementSetAttributeValue(w, "AXMinimized" as CFString, kCFBooleanFalse)
+            }
+            WindowList.raise(info)
         case "minimize":
             try check(AXUIElementSetAttributeValue(w, "AXMinimized" as CFString, kCFBooleanTrue), "minimizar")
         case "restore":
@@ -69,7 +68,7 @@ enum WindowControl {
         default:
             throw ToolError("Ação desconhecida: \(action).")
         }
-        usleep(150_000)
+        try await Task.sleep(nanoseconds: 150_000_000)
         let f = AX.frame(w).map { "x=\(Int($0.minX)) y=\(Int($0.minY)) \(Int($0.width))x\(Int($0.height)) (global)" } ?? "?"
         return "OK: \(action) em \(label). Moldura agora: \(f)"
     }
@@ -123,6 +122,7 @@ enum WindowControl {
             let q = name.lowercased().replacingOccurrences(of: "...", with: "…")
             func title(_ e: AXUIElement) -> String { (AX.string(e, "AXTitle") ?? "").lowercased() }
             guard let match = list.first(where: { title($0) == q })
+                    ?? list.first(where: { Text.same(title($0), q) })
                     ?? list.first(where: { title($0).hasPrefix(q) })
                     ?? list.first(where: { title($0).contains(q) }) else {
                 throw ToolError("Não achei \"\(name)\" em \(trail.isEmpty ? "barra de menu" : trail.joined(separator: " › ")). Opções:\n\(describe(list))")
@@ -165,6 +165,41 @@ enum Clipboard {
             }
             return (parts.isEmpty ? "Área de transferência vazia." : parts.joined(separator: "\n\n"), image)
         }
+    }
+
+    /// Cola o texto e devolve o que o usuário tinha copiado.
+    static func paste(_ text: String) async throws {
+        let (saved, mine) = await MainActor.run { () -> ([[String: Data]], Int) in
+            let pb = NSPasteboard.general
+            let saved = (pb.pasteboardItems ?? []).map { item in
+                Dictionary(uniqueKeysWithValues: item.types.compactMap { t in item.data(forType: t).map { (t.rawValue, $0) } })
+            }
+            pb.clearContents()
+            let item = NSPasteboardItem()
+            item.setString(text, forType: .string)
+            // Gerenciadores de área de transferência ignoram itens com esta marca.
+            item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            pb.writeObjects([item])
+            return (saved, pb.changeCount)
+        }
+        var failure: Error?
+        do {
+            try AppState.shared.checkPaused()
+            try Input.pressCombo("cmd+v")
+            try await Task.sleep(nanoseconds: 500_000_000)      // o app lê a área de transferência depois do atalho
+        } catch { failure = error }
+        await MainActor.run {
+            let pb = NSPasteboard.general
+            guard pb.changeCount == mine else { return }        // alguém copiou outra coisa nesse meio-tempo
+            pb.clearContents()
+            let items = saved.map { types -> NSPasteboardItem in
+                let item = NSPasteboardItem()
+                for (t, d) in types { item.setData(d, forType: NSPasteboard.PasteboardType(t)) }
+                return item
+            }
+            if !items.isEmpty { pb.writeObjects(items) }
+        }
+        if let failure { throw failure }
     }
 
     static func write(text: String?, imagePath: String?) async throws -> String {
